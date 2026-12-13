@@ -37,6 +37,7 @@ local FALLBACK_CONTINENT = {
   ["Thousand Needles"] = "Kalimdor",
   ["Un'Goro Crater"] = "Kalimdor",
   ["Winterspring"] = "Kalimdor",
+  ["Mount Hyjal"] = "Kalimdor", -- Forever zone (1.4.1 Artisan turn-ins); map ID comes from the live C_Map walk
   ["Tirisfal Glades"] = "Eastern Kingdoms",
   ["Silverpine Forest"] = "Eastern Kingdoms",
   ["Undercity"] = "Eastern Kingdoms",

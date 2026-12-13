@@ -360,6 +360,8 @@ local function StepFromPicked(ordered)
       requiredCount = w.requiredCount or 1,
       zone = w.zone,
       npc = w.npc,
+      note = w.note,
+      tier = w.tier,
       coords = w.coords and { x = w.coords.x, y = w.coords.y } or nil,
       mapId = s.mapId or (WR.Route and WR.Route.MapIdForZone and WR.Route.MapIdForZone(w.zone)) or nil,
       continent = s.continent,
@@ -843,7 +845,7 @@ function Run.ShowBagReport(report, mode, picked, source)
       LayoutMessage(dlg, "WritRunner", "Nothing to check. Set a budget so the plan has writs, then try again.")
       PlaceButtons({ { text = "OK", onClick = CancelPendingStart } })
     elseif report.allDone or report.checkedCount == 0 then
-      LayoutMessage(dlg, "WritRunner", "Nothing left to check: every writ in the plan is already done today.")
+      LayoutMessage(dlg, "WritRunner", "Nothing left to check: every writ in the plan is already completed.")
       PlaceButtons({ { text = "OK", onClick = CancelPendingStart } })
     elseif report.missingCount and report.missingCount > 0 then
       local lines = FormatMissingLines(report)
@@ -1085,6 +1087,11 @@ local function CompleteStep(index, how, dailySource)
   -- removal to a turn-in and Reset could no longer restore it.
   if how ~= "daily" and writ and WR.Daily and WR.Daily.SetCompleted then
     WR.Daily.SetCompleted(writ, true, false, "turnin")
+  end
+  -- 1.4.1: every completed run step goes into the per-character writ history
+  -- (a #3 "manual" removal is not a turn-in and is not recorded).
+  if not (how == "daily" and dailySource == "manual") and WR.Ledger and WR.Ledger.RecordWritDone then
+    WR.Ledger.RecordWritDone(step.questId, how, step)
   end
   local done, total = Run.Counts()
   local nextStep, nextIndex = Run.CurrentStep()

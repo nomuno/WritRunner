@@ -5,19 +5,33 @@ local WR = WritRunner
 WR.Ledger = WR.Ledger or {}
 local L = WR.Ledger
 
--- Seeded Coin Pouch defaults. One table, easy to update when we bake in
--- more averages later. All four Forever IDs share the name "Coin Pouch";
--- the gold inside depends on the writ tier.
---   284584 = Journeyman (ForeverDB / Forever Quest Log)
---   284585 = Expert (ForeverDB: Moonsteel Broadsword and other Expert writs)
---   284583 and 284586 have no published quest sources yet
---   Artisan copper is the Wowhead Looter average (ConquestCapped ~75s agrees).
--- Journeyman/Expert copper is left nil: published ranges conflict.
--- itemID is nil until a database or a live open confirms it for that tier.
+-- Coin Pouch baselines used for every estimated net (1.4.1).
+-- Writs are one-time quests since the Dec 8 2026 hotfix, so we cannot keep
+-- learning per-pouch averages run after run. Instead every tier uses a fixed
+-- post-Dec-8 baseline derived from Blizzard's change:
+--   Dec 8 hotfix caps ("up to"): Journeyman 1g (was 50s), Expert 2g 50s
+--   (was 1g), Artisan 6g (was 2g).
+--   Wowhead Forever's three Coin Pouch pages (284584/284585/284586) list
+--   only the writs that award them, no payout data, and no post-Dec-8
+--   averages are published anywhere we found (checked 12 Dec 2026).
+--   So: baseline = new cap x 88.1%. 88.1% is the share of the cap that
+--   Darth's own 13 post-hotfix pouches paid on the Dec 12 2026 run
+--   (4 Journeyman + 7 Expert + 2 Artisan = 29g 51s 19c of a possible 33g 50s,
+--   295119 / 335000 = 0.88095), rounded to the nearest copper:
+--     Journeyman  10000 x 0.88095 =  8810 copper (88s 10c)
+--     Expert      25000 x 0.88095 = 22024 copper (2g 20s 24c)
+--     Artisan     60000 x 0.88095 = 52857 copper (5g 28s 57c)
+--   The old pre-hotfix Artisan seed (74.56s, Wowhead Looter average under
+--   the 2g cap) is retired: Darth's two post-hotfix Artisan pouches paid
+--   5g 44s and 5g 96s.
+-- Pouches you open are still logged (/writs pouches) for reference and run
+-- totals still use the real gold you looted, but estimates use these numbers.
+local POUCH_BASIS = "Dec 8 cap x 88.1%"
+local POUCH_CAP_SHARE = 295119 / 335000
 local POUCH_DEFAULTS = {
-  Journeyman = { itemID = 284584, copper = nil,  source = nil },
-  Expert     = { itemID = 284585, copper = nil,  source = nil },
-  Artisan    = { itemID = nil,    copper = 7456, source = "Wowhead Looter average" },
+  Journeyman = { itemID = 284584, copper = 8810,  cap = 10000, source = POUCH_BASIS },
+  Expert     = { itemID = 284585, copper = 22024, cap = 25000, source = POUCH_BASIS },
+  Artisan    = { itemID = 284586, copper = 52857, cap = 60000, source = POUCH_BASIS },
 }
 local POUCH_TIER_ORDER = { "Journeyman", "Expert", "Artisan" }
 local KNOWN_POUCH_IDS = { 284583, 284584, 284585, 284586 }
@@ -29,7 +43,15 @@ do
   end
 end
 local POUCH_NAME = "Coin Pouch"
-local HISTORY_MAX = 10
+local HISTORY_MAX = 50
+local WRIT_HISTORY_MAX = 400
+-- 1.4.1 history epoch: 2026-12-08 00:00 MST (America/Denver, UTC-7), the day
+-- of Blizzard's hotfix that made writs one-time. Everything from Dec 8 on is
+-- kept; older (daily-writ era) history is dropped once on upgrade.
+local HISTORY_EPOCH = 1796713200
+-- Bump when history needs another one-time cleanup. 2 = 1.4.1 one-time-writ
+-- history (anything older, or any pre-1.4.1 record, is dropped on upgrade).
+local HISTORY_VERSION = 2
 local WINDOW = 3
 local MATCH_WINDOW = 8
 -- Money with no pouch-open is usually vendor/loot; only wait long enough
@@ -463,22 +485,30 @@ local function TierForPouchId(itemId)
   return nil
 end
 
--- Returns copper, source ("learned" or "seed"), sample count, source label.
+-- Returns copper, kind ("baseline"), sample count (0), source label.
+-- 1.4.1: always the fixed post-Dec-8 baseline for the tier (see
+-- POUCH_DEFAULTS). Logged pouches no longer move the estimate.
 function L.ExpectedPouch(tier)
   if not tier then
     return nil
   end
-  L.NormalizePouchStats()
-  local st = StatsDB()
-  local rec = st and st[tier]
-  if rec and (rec.count or 0) > 0 and rec.totalCopper then
-    return math.floor(rec.totalCopper / rec.count + 0.5), "learned", rec.count, "your pouches"
-  end
   local seed = POUCH_DEFAULTS[tier]
   if seed and seed.copper then
-    return seed.copper, "seed", 0, seed.source
+    return seed.copper, "baseline", 0, seed.source
   end
   return nil, nil, 0, nil
+end
+
+-- Test/tuning hook: change a tier's baseline and re-estimate net everywhere.
+function L.SetPouchBaseline(tier, copper)
+  if not POUCH_DEFAULTS[tier] then
+    return false
+  end
+  POUCH_DEFAULTS[tier].copper = copper
+  if WR.UI and WR.UI.OnPouchAveragesChanged then
+    WR.UI.OnPouchAveragesChanged()
+  end
+  return true
 end
 
 function L.RecordPouchSample(tier, copper, itemID)
@@ -524,6 +554,34 @@ function L.RecordPouchSample(tier, copper, itemID)
   st[tier] = rec
 end
 
+-- Wipe learned per-tier pouch samples (e.g. pre-Dec-8 data). Prints the
+-- export line first so the old numbers can be copied out of chat. Seeded
+-- defaults are untouched. Returns the number of tiers cleared.
+function L.ResetPouchStats()
+  if not WR.db then
+    return 0
+  end
+  local before = 0
+  local old = WR.db.pouchStats
+  if type(old) == "table" then
+    local k, rec
+    for k, rec in pairs(old) do
+      if type(rec) == "table" and (rec.count or 0) > 0 then
+        before = before + 1
+      end
+    end
+  end
+  if before > 0 then
+    WR.Print("Old averages (copy from chat if you want them): " .. L.PouchStatsExport())
+  end
+  WR.db.pouchStats = {}
+  WR.Print(string.format("Cleared the logged Coin Pouch averages for %d tier%s. Estimated net always uses the post-Dec-8 baselines (/writs pouches), so estimates do not change.", before, before == 1 and "" or "s"))
+  if WR.UI and WR.UI.OnPouchAveragesChanged then
+    WR.UI.OnPouchAveragesChanged()
+  end
+  return before
+end
+
 function L.GetPouchStats()
   L.NormalizePouchStats()
   return WR.db and WR.db.pouchStats or {}
@@ -545,28 +603,22 @@ function L.PouchStatsLines()
   L.NormalizePouchStats()
   local st = WR.db and WR.db.pouchStats or {}
   local lines, i = {}, 1
-  lines[#lines + 1] = "Coin Pouch averages (saved across runs):"
+  lines[#lines + 1] = "Coin Pouch estimates (used for every estimated net):"
   for i = 1, #POUCH_TIER_ORDER do
     local tier = POUCH_TIER_ORDER[i]
     local rec = st[tier]
     local seed = POUCH_DEFAULTS[tier] or {}
-    local itemID = (rec and rec.itemID) or seed.itemID
+    local itemID = seed.itemID or (rec and rec.itemID)
     local idTxt = itemID and ("item " .. tostring(itemID)) or "item ?"
+    local line = string.format("  %s  %s  ~%s  (cap %s x %.1f%%)",
+      tier, idTxt, WR.MoneyText(seed.copper or 0), WR.MoneyText(seed.cap or 0),
+      POUCH_CAP_SHARE * 100)
     if rec and (rec.count or 0) > 0 then
-      local avg = AvgCopper(rec)
-      local mm = ""
-      if rec.min and rec.max then
-        mm = string.format("  (min %s, max %s)", WR.MoneyText(rec.min), WR.MoneyText(rec.max))
-      end
-      lines[#lines + 1] = string.format("  %s  %s  n=%d  avg %s%s",
-        tier, idTxt, rec.count, WR.MoneyText(avg), mm)
-    elseif seed.copper then
-      lines[#lines + 1] = string.format("  %s  %s  no samples yet  ~%s seeded (%s)",
-        tier, idTxt, WR.MoneyText(seed.copper), seed.source or "seed")
-    else
-      lines[#lines + 1] = string.format("  %s  %s  no samples yet", tier, idTxt)
+      line = line .. string.format("   logged: n=%d avg %s", rec.count, WR.MoneyText(AvgCopper(rec)))
     end
+    lines[#lines + 1] = line
   end
+  lines[#lines + 1] = "Baseline = Blizzard's Dec 8 cap x 88.1% (what your 13 post-hotfix pouches on Dec 12 paid). Logged pouches are for reference only."
   lines[#lines + 1] = "Known Coin Pouch item IDs: " .. table.concat(
     (function()
       local b, k = {}, 1
@@ -668,6 +720,12 @@ local function AfterPouchRecorded()
   end
   if WR.Tracker and WR.Tracker.RefreshStats then
     WR.Tracker.RefreshStats()
+  end
+  if WR.UI and WR.UI.OnPouchAveragesChanged then
+    WR.UI.OnPouchAveragesChanged()
+  end
+  if L.RefreshHistory then
+    L.RefreshHistory()
   end
 end
 
@@ -1262,50 +1320,389 @@ function L.ShowSummary(rec)
   summary:Show()
 end
 
-function L.ShowHistory()
-  local h = WR.db and WR.db.runHistory or {}
-  if #h == 0 then
-    WR.Print("No finished runs yet. Complete a run and click End run to store one. The last 10 are kept.")
-    return
+------------------------------------------------------------------------
+-- Writ history (1.4.1). Writs are one-time quests per character since the
+-- Dec 8 2026 hotfix, so every turn-in is kept: WritRunnerDB.writHistory
+-- holds one entry per writ, WritRunnerDB.runHistory the run totals.
+------------------------------------------------------------------------
+
+local TIER_COLOR = { Journeyman = "1eff00", Expert = "4aa3ff", Artisan = "c069ff" }
+
+local function WritHistory()
+  if not WR.db then
+    return nil
   end
-  if not history then
-    local f = CreateFrame("Frame", "WritRunnerRunHistory", UIParent, "BackdropTemplate")
-    f:SetSize(460, 360)
-    f:SetPoint("CENTER", UIParent, "CENTER", -40, 0)
-    f:SetFrameStrata("DIALOG")
-    pcall(function() f:SetToplevel(true) end)
-    f:SetMovable(true)
-    f:EnableMouse(true)
-    f:RegisterForDrag("LeftButton")
-    f:SetScript("OnDragStart", f.StartMoving)
-    f:SetScript("OnDragStop", f.StopMovingOrSizing)
-    f:SetClampedToScreen(true)
-    Backdrop(f)
-    f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    f.title:SetPoint("TOP", 0, -16)
-    f.title:SetText("Recent writ runs")
-    f.body = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    f.body:SetPoint("TOPLEFT", 20, -42)
-    f.body:SetPoint("RIGHT", f, "RIGHT", -20, 0)
-    f.body:SetJustifyH("LEFT")
-    f.body:SetJustifyV("TOP")
-    f.body:SetSpacing(2)
-    f.ok = MakeBtn(f, "Close", 100, function() f:Hide() end)
-    f.ok:SetPoint("BOTTOM", 0, 16)
-    if UISpecialFrames then
-      tinsert(UISpecialFrames, "WritRunnerRunHistory")
+  if type(WR.db.writHistory) ~= "table" then
+    WR.db.writHistory = {}
+  end
+  return WR.db.writHistory
+end
+
+function L.GetWritHistory()
+  return WritHistory() or {}
+end
+
+local function LockedCost(questId)
+  local lock = WR.UI and WR.UI.ActiveLock and WR.UI.ActiveLock()
+  if not lock or not lock.writs then
+    return nil
+  end
+  local i
+  for i = 1, #lock.writs do
+    local e = lock.writs[i]
+    if e.questId == questId and e.price and e.price.totalCopper then
+      return e.price.totalCopper
     end
-    history = f
   end
-  local blocks = {}
+  return nil
+end
+
+-- Record one completed writ (idempotent per questId). step is the run
+-- step when there is one; copper is the quest's direct gold if known.
+function L.RecordWritDone(questId, how, step, copper)
+  if not questId or not WR.db then
+    return nil
+  end
+  local writ = WR.Daily and WR.Daily.WritByQuestId and WR.Daily.WritByQuestId(questId)
+  if not writ then
+    return nil
+  end
+  local h = WritHistory()
   local i
   for i = #h, 1, -1 do
-    local rec = h[i]
-    local head = string.format("|cffd4a017%d. %s|r  %s", #h - i + 1, Stamp(rec.at), NetText(rec.net or 0))
-    blocks[#blocks + 1] = head .. "\n  " .. table.concat(LinesForRecord(rec), "\n  ")
+    local e = h[i]
+    if e.questId == questId then
+      if type(copper) == "number" and copper > 0 and not e.questGold then
+        e.questGold = copper
+      end
+      if step and (step.repGained or 0) > 0 then
+        e.rep = step.repGained
+      end
+      if e.how == "skip" and how == "quest" then
+        e.how = "quest"
+      end
+      L.RefreshHistory()
+      return e
+    end
   end
-  history.body:SetText(table.concat(blocks, "\n\n"))
-  history:Show()
+  local run = WR.db.run
+  local reward = (type(copper) == "number" and copper > 0) and copper
+    or (WR.db.rewardMoney and WR.db.rewardMoney[questId]) or nil
+  local e = {
+    questId = questId,
+    at = Now(),
+    name = writ.writItemName,
+    item = writ.requiredItemName,
+    count = writ.requiredCount or 1,
+    tier = writ.tier,
+    profession = writ.profession,
+    npc = writ.npc,
+    zone = writ.zone,
+    rep = (step and (step.repGained or 0) > 0 and step.repGained) or writ.rep,
+    how = how or "quest",
+    cost = LockedCost(questId),
+    questGold = reward,
+    estPouch = L.ExpectedPouch(writ.tier),
+    runStartedAt = run and run.active and run.startedAt or nil,
+  }
+  h[#h + 1] = e
+  while #h > WRIT_HISTORY_MAX do
+    table.remove(h, 1)
+  end
+  L.RefreshHistory()
+  return e
+end
+
+-- One-time 1.4.1 migration, run from ADDON_LOADED for every install that
+-- upgrades from an older version (WritRunnerDB.historyVersion < 2, which is
+-- every pre-1.4.1 SavedVariables file): drop all run/writ history from before
+-- the Dec 8 2026 hotfix (older than the epoch, or with no timestamp, or not a
+-- table), so daily-era history never shows in the one-time History window.
+-- Then seed the writ history from today's active run (its steps have no
+-- per-step time, so they get the run start time, marked approx).
+-- WritRunnerDB is account-wide SavedVariables, so this runs once per
+-- account/WTF folder and covers every character on it.
+-- Not touched: completed marks (the game's one-time flags stay the truth),
+-- the active run, the shopping lock, the buy log and logged pouch stats.
+function L.MigrateHistory(epoch)
+  local db = WR.db
+  if not db or (tonumber(db.historyVersion) or 0) >= HISTORY_VERSION then
+    return false
+  end
+  epoch = epoch or HISTORY_EPOCH
+  local keptRuns, droppedRuns = {}, 0
+  local i
+  for i = 1, #(db.runHistory or {}) do
+    local rec = db.runHistory[i]
+    if type(rec) == "table" and type(rec.at) == "number" and rec.at >= epoch then
+      keptRuns[#keptRuns + 1] = rec
+    else
+      droppedRuns = droppedRuns + 1
+    end
+  end
+  db.runHistory = keptRuns
+  local keptWrits, have = {}, {}
+  for i = 1, #(type(db.writHistory) == "table" and db.writHistory or {}) do
+    local e = db.writHistory[i]
+    if type(e) == "table" and type(e.at) == "number" and e.at >= epoch and e.questId and not have[e.questId] then
+      keptWrits[#keptWrits + 1] = e
+      have[e.questId] = true
+    end
+  end
+  db.writHistory = keptWrits
+  local seeded = 0
+  local run = db.run
+  if run and run.active and type(run.startedAt) == "number" and run.startedAt >= epoch then
+    for i = 1, #(run.steps or {}) do
+      local s = run.steps[i]
+      if s.done and s.questId and not have[s.questId] and s.repStatus ~= "skipped" then
+        local writ = WR.Daily and WR.Daily.WritByQuestId and WR.Daily.WritByQuestId(s.questId)
+        if writ then
+          keptWrits[#keptWrits + 1] = {
+            questId = s.questId,
+            at = run.startedAt,
+            approx = true,
+            name = writ.writItemName,
+            item = writ.requiredItemName,
+            count = writ.requiredCount or 1,
+            tier = writ.tier,
+            profession = writ.profession,
+            npc = writ.npc,
+            zone = writ.zone,
+            rep = ((s.repGained or 0) > 0 and s.repGained) or writ.rep,
+            how = "quest",
+            cost = LockedCost(s.questId),
+            questGold = db.rewardMoney and db.rewardMoney[s.questId] or nil,
+            estPouch = L.ExpectedPouch(writ.tier),
+            runStartedAt = run.startedAt,
+          }
+          have[s.questId] = true
+          seeded = seeded + 1
+        end
+      end
+    end
+  end
+  db.historyEpoch = epoch
+  db.historyVersion = HISTORY_VERSION
+  db.historyMigration = { version = "1.4.1", at = Now(), droppedRuns = droppedRuns, seededWrits = seeded }
+  if WR.Print and (droppedRuns > 0 or seeded > 0) then
+    WR.Print(string.format("History now starts at the Dec 8 hotfix: removed %d older run%s, added %d writ%s from the current run. Open it with the History button.",
+      droppedRuns, droppedRuns == 1 and "" or "s", seeded, seeded == 1 and "" or "s"))
+  end
+  return true, droppedRuns, seeded
+end
+
+L.HISTORY_WIDTH = 500
+
+local function HistoryFrame()
+  if history then
+    return history
+  end
+  local f = CreateFrame("Frame", "WritRunnerRunHistory", UIParent, "BackdropTemplate")
+  f:SetSize(560, 520)
+  f:SetPoint("CENTER", UIParent, "CENTER", -40, 0)
+  f:SetFrameStrata("DIALOG")
+  pcall(function() f:SetToplevel(true) end)
+  f:SetMovable(true)
+  f:EnableMouse(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", f.StartMoving)
+  f:SetScript("OnDragStop", f.StopMovingOrSizing)
+  f:SetClampedToScreen(true)
+  Backdrop(f)
+  f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  f.title:SetPoint("TOP", 0, -16)
+  f.title:SetText("Writ history")
+  f.sub = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.sub:SetPoint("TOPLEFT", 20, -40)
+  f.sub:SetPoint("TOPRIGHT", -20, -40)
+  f.sub:SetJustifyH("CENTER")
+  local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+  close:SetPoint("TOPRIGHT", -4, -4)
+  close:SetScript("OnClick", function() f:Hide() end)
+
+  -- Scrolling list: a ScrollFrame with a scroll bar, a scroll child whose
+  -- height is the sum of its lines, and mouse-wheel scrolling.
+  local sf = CreateFrame("ScrollFrame", "WritRunnerHistoryScroll", f, "UIPanelScrollFrameTemplate")
+  sf:SetPoint("TOPLEFT", 18, -60)
+  sf:SetPoint("BOTTOMRIGHT", -38, 46)
+  local child = CreateFrame("Frame", nil, sf)
+  child:SetSize(L.HISTORY_WIDTH, 1)
+  sf:SetScrollChild(child)
+  sf:EnableMouseWheel(true)
+  sf:SetScript("OnMouseWheel", function(self, delta)
+    local cur = tonumber(self:GetVerticalScroll()) or 0
+    local maxV = tonumber(self:GetVerticalScrollRange()) or 0
+    local v = cur - (delta or 0) * 48
+    if v < 0 then v = 0 end
+    if v > maxV then v = maxV end
+    self:SetVerticalScroll(v)
+  end)
+  f.scroll, f.child, f.lines = sf, child, {}
+  f.ok = MakeBtn(f, "Close", 100, function() f:Hide() end)
+  f.ok:SetPoint("BOTTOM", 0, 14)
+  if UISpecialFrames then
+    tinsert(UISpecialFrames, "WritRunnerRunHistory")
+  end
+  f:Hide()
+  history = f
+  return f
+end
+
+local function MoneyStr(c)
+  return WR.MoneyText and WR.MoneyText(c or 0) or tostring(c or 0)
+end
+
+local function StepRep(questId)
+  local run = WR.db and WR.db.run
+  if not run or not run.active then
+    return nil
+  end
+  local i
+  for i = 1, #(run.steps or {}) do
+    local s = run.steps[i]
+    if s.questId == questId and (s.repGained or 0) > 0 then
+      return s.repGained
+    end
+  end
+  return nil
+end
+
+-- Build the list of {text, font, indent, gap} items the window shows.
+function L.HistoryItems()
+  local items = {}
+  local function add(text, font, indent, gap)
+    items[#items + 1] = { text = text, font = font or "GameFontHighlightSmall", indent = indent or 0, gap = gap or 4 }
+  end
+  local wh = L.GetWritHistory()
+  local runs = WR.db and WR.db.runHistory or {}
+  local repSum, costSum, costN, qgSum, pouchSum = 0, 0, 0, 0, 0
+  local i
+  for i = 1, #wh do
+    local e = wh[i]
+    repSum = repSum + (StepRep(e.questId) or e.rep or 0)
+    if e.cost then costSum, costN = costSum + e.cost, costN + 1 end
+    qgSum = qgSum + (e.questGold or 0)
+    pouchSum = pouchSum + (L.ExpectedPouch(e.tier) or 0)
+  end
+
+  local run = WR.db and WR.db.run
+  if run and run.active then
+    add("Current run", "GameFontNormal", 0, 2)
+    local rec = L.BuildRecord("active")
+    add(table.concat(LinesForRecord(rec), "\n"), nil, 10, 10)
+  end
+
+  add(string.format("Runs (%d)", #runs), "GameFontNormal", 0, 2)
+  if #runs == 0 then
+    add("|cff999999No finished runs since Dec 8 yet. Click End run on the tracker to save one.|r", nil, 10, 10)
+  end
+  for i = #runs, 1, -1 do
+    local rec = runs[i]
+    add(string.format("|cffd4a017%s|r  %s", Stamp(rec.at), NetText(rec.net or 0)), nil, 0, 1)
+    add(table.concat(LinesForRecord(rec), "\n"), nil, 10, 10)
+  end
+
+  add(string.format("Completed writs (%d)", #wh), "GameFontNormal", 0, 2)
+  if #wh == 0 then
+    add("|cff999999No writs recorded yet. Every writ you turn in from now on is listed here.|r", nil, 10, 6)
+  else
+    local tot = string.format("Rep %d   Quest gold %s   Coin Pouches ~%s (baseline)", repSum, MoneyStr(qgSum), MoneyStr(pouchSum))
+    if costN > 0 then
+      tot = tot .. string.format("   Planned cost %s (%d of %d)", MoneyStr(costSum), costN, #wh)
+    end
+    add("|cffbbbbbb" .. tot .. "|r", nil, 10, 6)
+  end
+  for i = #wh, 1, -1 do
+    local e = wh[i]
+    local when
+    if e.approx then
+      when = (date and date("%a %b %d", e.at) or tostring(e.at)) .. " (run)"
+    else
+      when = Stamp(e.at)
+    end
+    local name = (e.name or ("quest " .. tostring(e.questId))):gsub("^Craftsman's Writ: ", "")
+    local head = string.format("|cff888888%s|r  |cff%s%s|r  %s", when, TIER_COLOR[e.tier or ""] or "cccccc", e.tier or "?", name)
+    local bits = {}
+    if e.profession then bits[#bits + 1] = e.profession end
+    bits[#bits + 1] = string.format("+%d rep", StepRep(e.questId) or e.rep or 0)
+    if e.cost then bits[#bits + 1] = "cost " .. MoneyStr(e.cost) end
+    if e.questGold then bits[#bits + 1] = "quest gold " .. MoneyStr(e.questGold) end
+    if e.npc or e.zone then bits[#bits + 1] = (e.npc or "?") .. ", " .. (e.zone or "?") end
+    if e.how == "skip" or e.how == "manual" then bits[#bits + 1] = "marked done" end
+    add(head .. "\n|cffaaaaaa    " .. table.concat(bits, "  -  ") .. "|r", nil, 0, 3)
+  end
+  return items, { writs = #wh, runs = #runs, rep = repSum }
+end
+
+function L.RenderHistory()
+  local f = HistoryFrame()
+  local items, totals = L.HistoryItems()
+  f.sub:SetText(string.format("%d writ%s turned in on this character since Dec 8 2026  -  +%d rep  -  %d run%s saved",
+    totals.writs, totals.writs == 1 and "" or "s", totals.rep, totals.runs, totals.runs == 1 and "" or "s"))
+  local y, i = 0
+  for i = 1, #items do
+    local it = items[i]
+    local fs = f.lines[i]
+    if not fs then
+      fs = f.child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      fs:SetJustifyH("LEFT")
+      fs:SetJustifyV("TOP")
+      if fs.SetWordWrap then fs:SetWordWrap(true) end
+      f.lines[i] = fs
+    end
+    local fo = _G and _G[it.font]
+    if fo and fs.SetFontObject then
+      fs:SetFontObject(fo)
+    end
+    fs:ClearAllPoints()
+    fs:SetPoint("TOPLEFT", f.child, "TOPLEFT", it.indent, -y)
+    fs:SetWidth(L.HISTORY_WIDTH - it.indent)
+    fs:SetText(it.text)
+    fs:Show()
+    local h = tonumber(fs:GetStringHeight()) or 12
+    if h < 12 then h = 12 end
+    y = y + h + it.gap
+  end
+  for i = #items + 1, #f.lines do
+    f.lines[i]:Hide()
+  end
+  f.contentHeight = math.max(1, y + 8)
+  f.child:SetHeight(f.contentHeight)
+  f.shownItems = #items
+  if f.scroll.UpdateScrollChildRect then
+    f.scroll:UpdateScrollChildRect()
+  end
+  return #items
+end
+
+function L.RefreshHistory()
+  if not history or not history:IsShown() then
+    return
+  end
+  L.RenderHistory()
+end
+
+function L.ShowHistory()
+  local f = HistoryFrame()
+  f:Show()
+  L.RenderHistory()
+  if f.scroll.SetVerticalScroll then
+    f.scroll:SetVerticalScroll(0)
+  end
+end
+
+function L.ToggleHistory()
+  local f = HistoryFrame()
+  if f:IsShown() then
+    f:Hide()
+  else
+    L.ShowHistory()
+  end
+end
+
+function L._HistoryFrame()
+  return HistoryFrame()
 end
 
 ------------------------------------------------------------------------
@@ -1369,6 +1766,18 @@ end
 
 function L.FinishRun(reason)
   local rec = L.BuildRecord(reason)
+  -- 1.4.1: which writs this run turned in (for history).
+  local run = WR.db and WR.db.run
+  if run and run.steps then
+    local ids, k = {}
+    for k = 1, #run.steps do
+      if run.steps[k].done and run.steps[k].questId then
+        ids[#ids + 1] = run.steps[k].questId
+      end
+    end
+    rec.questIds = ids
+    rec.startedAt = run.startedAt
+  end
   if rec.done and rec.done > 0 or (rec.spent or 0) > 0 or (rec.pouchGold or 0) > 0 then
     L.SaveHistory(rec)
   end
@@ -1378,6 +1787,7 @@ function L.FinishRun(reason)
   if reminder then
     reminder:Hide()
   end
+  L.RefreshHistory()
   return rec
 end
 

@@ -56,7 +56,10 @@ function WR.PlayerFaction()
 end
 
 function WR.Confirmed(writ)
-  return writ and writ.confirmation == "cc" and writ.zone and writ.npc
+  -- "cc" = ConquestCapped guide; "wowhead" = Wowhead Forever quest page
+  -- end NPC plus NPC map data (1.4.1 Artisan audit, 12 Dec 2026).
+  local c = writ and writ.confirmation
+  return writ and (c == "cc" or c == "wowhead") and writ.zone and writ.npc and true or false
 end
 
 local events = CreateFrame("Frame")
@@ -99,6 +102,10 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
   if event == "ADDON_LOADED" and arg1 == WR.ADDON_NAME then
     WritRunnerDB = CopyDefaults(defaults, WritRunnerDB)
     WR.db = WritRunnerDB
+    -- 1.4.1: one-time prune of history from before the Dec 8 2026 hotfix.
+    if WR.Ledger and WR.Ledger.MigrateHistory then
+      WR.Ledger.MigrateHistory()
+    end
     if WR.Daily then
       WR.Daily.EnsureReset()
     end
@@ -138,6 +145,11 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
     if WR.Run and WR.Run.OnQuestTurnedIn then
       WR.Run.OnQuestTurnedIn(arg1)
     end
+    -- Writ history (one entry per writ; a run step already recorded it,
+    -- this fills in the quest gold or records writs turned in outside a run).
+    if WR.Ledger and WR.Ledger.RecordWritDone and IsWritQuest(arg1) then
+      WR.Ledger.RecordWritDone(arg1, "quest", nil, arg3)
+    end
     if WR.Daily then
       WR.Daily.OnQuestTurnedIn(arg1)
     end
@@ -149,7 +161,7 @@ SLASH_WRITRUNNER2 = "/writrunner"
 SlashCmdList.WRITRUNNER = function(msg)
   msg = (msg or ""):lower():match("^%s*(.-)%s*$")
   if msg == "help" then
-    WR.Print("Commands: /writs toggles the window. /writs start, /writs check, /writs track, /writs end, /writs minimap, /writs reroute (rebuild remaining run order), /writs buy (step-by-step buying at the Auction House), /writs ahbutton (debug the AH title-bar button), /writs history (recent run totals), /writs pouches (learned Coin Pouch averages), /writs pouches export (copyable stats line), /writs reset (clears today's completed writs after a confirm popup).")
+    WR.Print("Commands: /writs toggles the window. /writs start, /writs check, /writs track, /writs end, /writs minimap, /writs reroute (rebuild remaining run order), /writs buy (step-by-step buying at the Auction House), /writs ahbutton (debug the AH title-bar button), /writs history (recent run totals), /writs pouches (learned Coin Pouch averages), /writs pouches export (copyable stats line), /writs pouches reset (wipe learned Coin Pouch averages), /writs reset (clears WritRunner's own completed marks after a confirm popup; writs the game flags as completed stay done).")
     return
   end
   if msg == "reset" then
@@ -160,7 +172,7 @@ SlashCmdList.WRITRUNNER = function(msg)
       end
       if WR.Daily and WR.Daily.ClearCompleted then
         WR.Daily.ClearCompleted()
-        WR.Print("Cleared today's completed-writ list.")
+        WR.Print("Cleared WritRunner's completed-writ marks. Writs the game flags as completed will reappear as done.")
       end
       if WR.Run and WR.Run.IsActive and WR.Run.IsActive() then
         WR.Run.End()
@@ -168,8 +180,8 @@ SlashCmdList.WRITRUNNER = function(msg)
     end
     if WR.UI and WR.UI.ShowConfirm then
       WR.UI.ShowConfirm({
-        title = "Reset today's writs",
-        message = "Clear all of today's completed writs? This includes both turn-ins and writs you removed in #3, and it will end any active run.",
+        title = "Reset completed writs",
+        message = "Clear WritRunner's completed-writ marks? This includes both turn-ins and writs you removed in #3, and it will end any active run. Writs are one-time quests: anything the game flags as completed will show as done again right away.",
         accept = "Confirm",
         cancel = "Cancel",
         OnAccept = doReset,
@@ -227,6 +239,12 @@ SlashCmdList.WRITRUNNER = function(msg)
   if msg == "pouches" or msg == "pouch" then
     if WR.Ledger and WR.Ledger.PrintPouchStats then
       WR.Ledger.PrintPouchStats()
+    end
+    return
+  end
+  if msg == "pouches reset" or msg == "pouch reset" then
+    if WR.Ledger and WR.Ledger.ResetPouchStats then
+      WR.Ledger.ResetPouchStats()
     end
     return
   end

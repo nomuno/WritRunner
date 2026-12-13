@@ -74,6 +74,9 @@ local function ConfLabel(conf)
   if conf == "cc-partial" then
     return "|cffcccc66cc-partial|r"
   end
+  if conf == "wowhead" then
+    return "|cff66cc66wowhead|r"
+  end
   if conf == "wowhead-comment" or conf == "wowhead-guide" then
     return "|cffccaa66" .. (conf or "") .. "|r"
   end
@@ -93,7 +96,8 @@ end
 -- Shopping-list lock (1.2.3). Once the player makes the Auctionator list in
 -- #4, the plan is frozen: Auctionator price updates (every AH search updates
 -- its database) never re-pick writs or rewrite the Auctionator list. Only the
--- Re-plan button (with a confirm popup) or the daily reset changes it.
+-- Re-plan button (with a confirm popup) or the next server-reset cycle (once
+-- no run is active) changes it.
 local lockDrift = false -- fresh prices/limits would pick a different plan
 
 local function CopyPrice(price)
@@ -115,7 +119,8 @@ local function ActiveLock()
     return nil
   end
   local lock = db.shopLock
-  -- The lock belongs to one daily cycle; a new day starts a fresh plan.
+  -- The lock belongs to one reset cycle; a new day starts a fresh plan (the
+  -- cycle does not roll while a run is active).
   if lock.resetAt and db.resetAt and math.abs(lock.resetAt - db.resetAt) > 120 then
     db.shopLock = nil
     return nil
@@ -174,6 +179,12 @@ local function LockedPicked(lock)
       local price = CopyPrice(entry.price)
       if price.known == nil then
         price.known = price.totalCopper ~= nil
+      end
+      -- 1.4.1: the cost stays frozen, but the Coin Pouch estimate and net are
+      -- recomputed from the current per-tier baseline (they were frozen at
+      -- lock time, so a locked plan kept showing the old pouch numbers).
+      if WR.AttachPouchEstimate then
+        WR.AttachPouchEstimate(price, w)
       end
       rows[#rows + 1] = { writ = w, price = price }
       total = total + (price.totalCopper or 0)
@@ -820,17 +831,12 @@ function RefreshRows()
     pickedCount,
     WR.MoneyText(spent)
   )
-  local resetTxt = ""
-  local okR, secs = pcall(function()
-    if C_DateAndTime and C_DateAndTime.GetSecondsUntilDailyReset then
-      return C_DateAndTime.GetSecondsUntilDailyReset()
-    end
-    return GetQuestResetTime and GetQuestResetTime()
-  end)
-  if okR and type(secs) == "number" and secs > 0 then
-    resetTxt = string.format("  ·  reset in %dh %02dm", math.floor(secs / 3600), math.floor((secs % 3600) / 60))
+  -- Writs are one-time quests now, so there is no daily reset countdown.
+  local lvlTxt = ""
+  if (WR.levelExcluded or 0) > 0 then
+    lvlTxt = string.format("  ·  %d writ%s above your level hidden", WR.levelExcluded, WR.levelExcluded == 1 and "" or "s")
   end
-  frame.status:SetText(status .. "  ·  " .. ah .. resetTxt)
+  frame.status:SetText(status .. "  ·  " .. ah .. lvlTxt)
 
   if frame.qualify then
     local q
@@ -1267,6 +1273,25 @@ local function BuildFrame()
     frame:Hide()
   end)
 
+  -- 1.4.1: History lives here now (it used to be on the run tracker).
+  local histBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+  histBtn:SetSize(80, 22)
+  histBtn:SetPoint("TOPRIGHT", -34, -10)
+  histBtn:SetText("History")
+  histBtn:SetScript("OnClick", function()
+    if WR.Ledger and WR.Ledger.ToggleHistory then
+      WR.Ledger.ToggleHistory()
+    end
+  end)
+  histBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText("History")
+    GameTooltip:AddLine("Every writ this character has turned in (writs are one-time since Dec 8) and your run totals: spent, Coin Pouch gold, net and rep. Scrolls.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  histBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  frame.histBtn = histBtn
+
   local function MakeButton(text, x, y, onClick, width)
     local btn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     btn:SetSize(width or 160, 22)
@@ -1295,7 +1320,7 @@ local function BuildFrame()
   frame.maxBox = CreateGoldBox(frame, "Max per writ", 32, -148, db.maxGold)
   frame.budgetBox = CreateGoldBox(frame, "Budget gold", 200, -148, db.budgetGold)
   frame.hideUnconf = CreateCheck(frame, "Hide unconfirmed", 340, -146, db.hideUnconfirmed ~= false)
-  frame.hideDone = CreateCheck(frame, "Hide done today", 480, -146, db.hideCompleted ~= false)
+  frame.hideDone = CreateCheck(frame, "Hide completed", 480, -146, db.hideCompleted ~= false)
   frame.showSealed = CreateCheck(frame, "Sealed envelopes", 610, -146, db.showSealed ~= false)
 
   frame.sealed = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -1491,7 +1516,7 @@ local function BuildFrame()
         if p.estPouchKind == "learned" then
           src = string.format("from %d of your pouches", p.estPouchN or 0)
         else
-          src = p.estPouchSource or "seeded average"
+          src = p.estPouchSource or "post-Dec 8 baseline"
         end
         GameTooltip:AddLine("Coin Pouch est.: ~" .. WR.MoneyText(p.estPouch) .. " (" .. src .. ")", 0.9, 0.85, 0.5)
       elseif w.tier then
@@ -1510,12 +1535,15 @@ local function BuildFrame()
         dest = dest .. string.format(" (%.1f, %.1f)", w.coords.x, w.coords.y)
       end
       GameTooltip:AddLine("Turn-in: " .. dest, 0.8, 0.8, 1)
+      if w.note then
+        GameTooltip:AddLine(w.note, 0.8, 0.8, 0.8, true)
+      end
       GameTooltip:AddLine("Source: " .. (w.confirmation or "unmapped"), 0.7, 0.7, 0.7)
       local done = WR.Daily and WR.Daily.IsCompleted(w)
       local turnedIn = WR.Daily and WR.Daily.IsTurnedIn and WR.Daily.IsTurnedIn(w)
       local st = w.questId and staged[w.questId]
       if turnedIn then
-        GameTooltip:AddLine("Turned in today. This box is locked, and Reset will not restore this writ.", 0.6, 0.75, 0.95, true)
+        GameTooltip:AddLine("Already turned in (one-time writ). This box is locked, and Reset will not restore this writ.", 0.6, 0.75, 0.95, true)
       elseif st == true and not done then
         GameTooltip:AddLine("Staged for removal. Click Confirm under the list to take it out of #4 and #5, or tick the box again to undo.", 1, 0.7, 0.4, true)
       elseif st == false and done then
@@ -1679,7 +1707,7 @@ local function BuildFrame()
   tip:SetPoint("TOPLEFT", 18, footY)
   tip:SetPoint("TOPRIGHT", -18, footY)
   tip:SetJustifyH("LEFT")
-  tip:SetText("Tip: to reset all of today's completed writs, type /writs reset in chat. The list also clears on its own at the daily reset.")
+  tip:SetText("Tip: writs are one-time quests, so completed ones stay hidden. /writs reset clears WritRunner's own completed marks (anything the game says you finished comes straight back) and ends any active run.")
 
   frame.checkBagsBtn = MakeButton("Check bags", 272, btnY, function()
     UI.CheckBags()
@@ -1707,7 +1735,12 @@ local function BuildFrame()
     if WR.Tracker and WR.Tracker.Toggle then
       WR.Tracker.Toggle()
     end
+    UI.UpdateTrackerButton()
   end, 105)
+
+  frame:SetScript("OnShow", function()
+    UI.UpdateTrackerButton()
+  end)
 
   UI.UpdateRunButtons()
 
@@ -1761,7 +1794,7 @@ function UI.ResetAllToday()
   UI.ClearShopLock()
   if WR.Daily and WR.Daily.ClearCompleted then
     WR.Daily.ClearCompleted()
-    WR.Print("Cleared today's completed-writ list.")
+    WR.Print("Cleared WritRunner's completed-writ marks. Writs the game flags as completed will reappear as done.")
   end
   if WR.Run and WR.Run.IsActive and WR.Run.IsActive() then
     WR.Run.End()
@@ -1971,12 +2004,45 @@ function UI.UpdateRunButtons()
       frame.startBtn:SetText("Start run")
     end
   end
-  if frame.trackBtn then
-    if WR.Tracker and WR.Tracker.IsShown and WR.Tracker.IsShown() then
-      frame.trackBtn:SetText("Hide tracker")
-    else
-      frame.trackBtn:SetText("Show tracker")
+  UI.UpdateTrackerButton()
+end
+
+-- "Hide tracker" only while the tracker window is actually on screen;
+-- otherwise "Show tracker". Called from Tracker Show/Hide/OnShow/OnHide,
+-- the button itself, the main window's OnShow and every refresh.
+function UI.UpdateTrackerButton()
+  if not frame or not frame.trackBtn then
+    return
+  end
+  if WR.Tracker and WR.Tracker.IsShown and WR.Tracker.IsShown() then
+    frame.trackBtn:SetText("Hide tracker")
+  else
+    frame.trackBtn:SetText("Show tracker")
+  end
+end
+
+-- 1.4.1: re-estimate pouch gold and net (#3 rows, plan summary, Rank by net
+-- gold) whenever the per-tier Coin Pouch numbers change. Coalesced so a stack
+-- of pouches opened together refreshes once.
+local pouchRefreshPending
+function UI.OnPouchAveragesChanged()
+  if not frame or not frame:IsShown() then
+    return
+  end
+  if pouchRefreshPending then
+    return
+  end
+  pouchRefreshPending = true
+  local function go()
+    pouchRefreshPending = nil
+    if frame and frame:IsShown() then
+      UI.Refresh()
     end
+  end
+  if C_Timer and C_Timer.After then
+    C_Timer.After(0.5, go)
+  else
+    go()
   end
 end
 
@@ -2129,15 +2195,6 @@ function UI.CreateMinimapButton()
     local r = WR.Rep and WR.Rep.Get and WR.Rep.Get()
     if r and not r.missing then
       GameTooltip:AddLine(string.format("%s: %s %d/%d", r.name, r.standing or "?", r.value - r.min, r.max - r.min), 0.4, 1, 0.4)
-    end
-    local ok, secs = pcall(function()
-      if C_DateAndTime and C_DateAndTime.GetSecondsUntilDailyReset then
-        return C_DateAndTime.GetSecondsUntilDailyReset()
-      end
-      return GetQuestResetTime and GetQuestResetTime()
-    end)
-    if ok and type(secs) == "number" then
-      GameTooltip:AddLine(string.format("Daily reset in %dh %02dm", math.floor(secs / 3600), math.floor((secs % 3600) / 60)), 1, 1, 1)
     end
     if WR.Run and WR.Run.IsActive and WR.Run.IsActive() then
       local done, total = WR.Run.Counts()

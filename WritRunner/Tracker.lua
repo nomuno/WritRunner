@@ -299,6 +299,9 @@ local function RefreshSteps()
       if color == "|cffff4040" and not s.done then
         line.text2 = line.text2 .. "  |cffff4040missing items|r"
       end
+      if s.note and not s.done then
+        line.text2 = line.text2 .. "\n|cffaaaaaa    " .. s.note .. "|r"
+      end
       if s.done and s.clockStart then
         line.text2 = line.text2 .. "\n|cff888888    timer started here|r"
       elseif s.done and s.splitTime then
@@ -681,15 +684,7 @@ local function BuildFrame()
     end
   end)
 
-  local histBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-  histBtn:SetSize(70, 20)
-  histBtn:SetPoint("BOTTOM", 0, 8)
-  histBtn:SetText("History")
-  histBtn:SetScript("OnClick", function()
-    if WR.Ledger and WR.Ledger.ShowHistory then
-      WR.Ledger.ShowHistory()
-    end
-  end)
+  -- 1.4.1: History moved to the main window (header, beside the close X).
 
   local endBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
   endBtn:SetSize(80, 20)
@@ -700,6 +695,16 @@ local function BuildFrame()
       WR.Run.End()
     end
   end)
+
+  -- Keep the main window's Show/Hide tracker label in sync however the
+  -- tracker opens or closes (toggle, X button, Start run, End run, /reload).
+  local function SyncMainButton()
+    if WR.UI and WR.UI.UpdateTrackerButton then
+      WR.UI.UpdateTrackerButton()
+    end
+  end
+  frame:SetScript("OnShow", SyncMainButton)
+  frame:SetScript("OnHide", SyncMainButton)
 
   frame:Hide()
   Tracker.frame = frame
@@ -714,6 +719,9 @@ function Tracker.Show()
   end
   Tracker.Refresh()
   frame:Show()
+  if WR.UI and WR.UI.UpdateTrackerButton then
+    WR.UI.UpdateTrackerButton()
+  end
 end
 
 function Tracker.Hide()
@@ -722,6 +730,9 @@ function Tracker.Hide()
   end
   if frame then
     frame:Hide()
+  end
+  if WR.UI and WR.UI.UpdateTrackerButton then
+    WR.UI.UpdateTrackerButton()
   end
 end
 

@@ -1,4 +1,5 @@
--- Daily completion tracking. Resets when the daily reset rolls over.
+-- Completion tracking for Craftsman's Writs (one-time quests per character since Dec 8 2026).
+-- The module keeps its old name (Daily) so existing callers keep working.
 
 local WR = WritRunner
 WR.Daily = WR.Daily or {}
@@ -22,6 +23,12 @@ function Daily.NextResetTime()
   return (GetServerTime and GetServerTime() or time()) + secs
 end
 
+-- Dec 8 2026: Craftsman's Writs are one-time quests per character, not
+-- dailies. db.completed, #3 staging and an active run are never cleared by the
+-- clock any more. The only thing this still does is roll db.resetAt forward so
+-- the per-cycle shopping lock and AH purchase log (which compare their saved
+-- resetAt to db.resetAt) start fresh on a new day. While a run is active the
+-- roll is deferred, so a run in progress keeps its lock and buy log.
 function Daily.EnsureReset()
   local db = WR.db
   if not db then
@@ -31,31 +38,16 @@ function Daily.EnsureReset()
   if not nextReset then
     return
   end
-  -- A stored reset timestamp in the past, or a stored time that no longer
-  -- matches today's upcoming reset, means the daily boundary has passed.
   local now = (GetServerTime and GetServerTime() or time())
-  local rolledOver = false
-  if not db.resetAt or db.resetAt == 0 or now >= db.resetAt then
-    -- resetAt == 0 is first init, not a real rollover.
-    if db.resetAt and db.resetAt ~= 0 and now >= db.resetAt then
-      rolledOver = true
-    end
-    db.completed = {}
-    if WR.UI and WR.UI.ClearStaging then
-      WR.UI.ClearStaging()
-    end
+  if not db.resetAt or db.resetAt == 0 then
     db.resetAt = nextReset
-  elseif math.abs((db.resetAt or 0) - nextReset) > 120 then
-    -- Clock skew or a missed rollover: trust the fresh API value.
-    rolledOver = true
-    db.completed = {}
-    if WR.UI and WR.UI.ClearStaging then
-      WR.UI.ClearStaging()
-    end
-    db.resetAt = nextReset
+    return
   end
-  if rolledOver and WR.Run and WR.Run.IsActive and WR.Run.IsActive() then
-    WR.Run.End("daily reset")
+  if now >= db.resetAt or math.abs(db.resetAt - nextReset) > 120 then
+    if WR.Run and WR.Run.IsActive and WR.Run.IsActive() then
+      return
+    end
+    db.resetAt = nextReset
   end
 end
 
@@ -249,7 +241,7 @@ function Daily.WritByQuestId(questId)
   return nil
 end
 
--- Recheck the daily boundary even if the window stays open across reset.
+-- Roll the shopping-lock / buy-log cycle at the server reset (completions are NOT cleared).
 local scheduled
 function Daily.ScheduleResetWatch()
   if scheduled or not C_Timer or not C_Timer.After then

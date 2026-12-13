@@ -24,6 +24,34 @@ function WR.GetAuctionPrice(itemId)
   return nil
 end
 
+-- Level requirements (Dec 8 2026 hotfix): Expert writs need level 20 and
+-- Artisan writs level 35. Journeyman has no minimum. If UnitLevel is missing
+-- or returns <= 0 (early login, headless tests) the player counts as eligible.
+WR.TIER_MIN_LEVEL = { Journeyman = 1, Expert = 20, Artisan = 35 }
+
+function WR.MinLevelForTier(tier)
+  return WR.TIER_MIN_LEVEL[tier or ""] or 1
+end
+
+function WR.PlayerLevel()
+  if not UnitLevel then
+    return nil
+  end
+  local ok, lvl = pcall(UnitLevel, "player")
+  if ok and type(lvl) == "number" and lvl > 0 then
+    return lvl
+  end
+  return nil
+end
+
+function WR.LevelOK(writ, level)
+  level = level or WR.PlayerLevel()
+  if not level or not writ then
+    return true
+  end
+  return level >= WR.MinLevelForTier(writ.tier)
+end
+
 function WR.PriceWrit(writ)
   local writCopper = WR.GetAuctionPrice(writ.writItemId)
   local unitCopper = WR.GetAuctionPrice(writ.requiredItemId)
@@ -256,7 +284,7 @@ end
 
 -- Scan bags (and the bank, cheaply) for named writs the player already
 -- owns. Routable ones are returned in `owned`; others in `skipped` with
--- a reason. Completed-today writs are ignored.
+-- a reason (including "requires level N"). Completed writs are ignored.
 function WR.CollectBagWrits()
   local owned, skipped = {}, {}
   local index = WritIndex()
@@ -264,6 +292,7 @@ function WR.CollectBagWrits()
   for itemId, writ in pairs(index) do
     if not (WR.Daily and WR.Daily.IsCompleted and WR.Daily.IsCompleted(writ)) then
       local bags, bank, total = 0, 0, 0
+      local levelOk = WR.LevelOK(writ)
       if WR.GetOwnedCount then
         bags, bank, total = WR.GetOwnedCount(itemId)
       else
@@ -286,7 +315,9 @@ function WR.CollectBagWrits()
           end
         end
         local ok, reason = true, nil
-        if WR.Route and WR.Route.IsRoutable then
+        if not levelOk then
+          ok, reason = false, string.format("requires level %d", WR.MinLevelForTier(writ.tier))
+        elseif WR.Route and WR.Route.IsRoutable then
           ok, reason = WR.Route.IsRoutable(writ)
         elseif not (writ.zone and writ.npc and writ.coords) then
           ok, reason = false, "no turn-in location"
@@ -326,10 +357,18 @@ function WR.RankWrits(opts)
   local rows = {}
   local writs = WritRunnerData and WritRunnerData.writs or {}
   local i
+  local playerLevel = WR.PlayerLevel()
+  WR.levelExcluded = 0
   for i = 1, #writs do
     local w = writs[i]
     if hideCompleted and WR.Daily and WR.Daily.IsCompleted(w) then
       -- skip
+    elseif not WR.LevelOK(w, playerLevel) then
+      -- Above the character's level (Expert 20, Artisan 35): never planned.
+      -- Active run snapshots are separate and are not affected.
+      if not (WR.Daily and WR.Daily.IsCompleted and WR.Daily.IsCompleted(w)) then
+        WR.levelExcluded = WR.levelExcluded + 1
+      end
     elseif hideUnconfirmed and not WR.Confirmed(w) then
       -- skip
     else
